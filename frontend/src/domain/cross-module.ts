@@ -18,6 +18,7 @@
 
 import { listRows, allRows, saveRows } from '@/data/local-store'
 import type { EntryRow } from '@/data/types'
+import { acceptanceNumber } from './calc'
 
 /* ------------------------------------------------------------------ */
 /* 类型定义                                                           */
@@ -149,7 +150,7 @@ export function flowTraverseCalcAdjust(): CrossModuleOutput[] {
         sourceField: '水平角',
         targetModule: 'calc',
         targetId: Number(calc.id),
-        summary: `导线 ${relatedTraverses.length} 条，水平角累计 ${angleSum.toFixed(1)}°，参与 ${calc['平差方法']} 平差`,
+        summary: `导线 ${relatedTraverses.length} 条，水平角累计 ${angleSum.toFixed(1)}°，参与 ${calc['平差方法']} 平差，受理编号 ${acceptanceNumber(calc)}`,
         status: 'linked',
       })
     } else {
@@ -348,7 +349,7 @@ export function flowLevelingCalcClosure(): CrossModuleOutput[] {
         sourceField: '高差值',
         targetModule: 'calc',
         targetId: Number(calc.id),
-        summary: `水准 ${relatedLeveling.length} 段，高差累计 ${heightSum.toFixed(4)}m，闭合 ${isOk ? '合格' : '超限'}`,
+        summary: `水准 ${relatedLeveling.length} 段，高差累计 ${heightSum.toFixed(4)}m，闭合 ${isOk ? '合格' : '超限'}，受理编号 ${acceptanceNumber(calc)}`,
         status: isOk ? 'linked' : 'pending',
       })
     } else {

@@ -46,7 +46,7 @@
         </tr>
       </thead>
       <tbody>
-        <tr v-for="row in rows" :key="String(row.id)" :data-testid="`row-${row.id}`" :data-status="String(row.status)">
+        <tr v-for="row in displayedRows" :key="String(row.id)" :data-testid="`row-${row.id}`" :data-status="String(row.status)">
           <td v-for="column in meta.fields" :key="column">{{ row[column] ?? '—' }}</td>
           <td>{{ row.status }}</td>
           <td class="row-actions">
@@ -62,13 +62,21 @@
             </button>
           </td>
         </tr>
-        <tr v-if="!rows.length">
+        <tr v-if="!displayedRows.length">
           <td :colspan="meta.fields.length + 2" class="empty-state">
             暂无{{ meta.name }}数据，可先登记{{ meta.entity }}
           </td>
         </tr>
       </tbody>
     </table></div>
+
+    <div v-if="hiddenCount > 0" class="load-more-wrap">
+      <button class="btn" data-testid="load-more" type="button" @click="loadMore">
+        加载更多（还有 {{ hiddenCount }} 条）
+      </button>
+    </div>
+
+    <component :is="modulePanel" v-if="modulePanel" :reload-token="reloadToken" />
 
     <div v-if="showCreate" class="modal-backdrop" data-testid="create-modal">
       <form class="modal" @submit.prevent="submitCreate">
@@ -129,7 +137,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 
 import {
   createEntry,
@@ -141,6 +149,7 @@ import {
 import type { EntryRow } from '@/data/types'
 import { executeAllFlows } from '@/domain/cross-module'
 import type { CrossModuleFlow } from '@/domain/cross-module'
+import { MODULE_PANELS } from '@/views/panels'
 
 const props = defineProps<{ moduleKey: string }>()
 const meta = moduleMeta(props.moduleKey)
@@ -153,6 +162,33 @@ const showCreate = ref(false)
 const creating = ref(false)
 const createValues = ref<Record<string, string>>({})
 const showCrossModule = ref(false)
+
+// 模块专属面板（如测绘报告的平差依据采用），注册表里没有就不渲染
+const modulePanel = MODULE_PANELS[meta.key]
+const reloadToken = ref(0)
+
+// ----- 窄屏首屏限量渲染：小屏先出 50 行，点「加载更多」再补；桌面保持全量 -----
+const COMPACT_QUERY = '(max-width: 720px)'
+const COMPACT_PAGE_SIZE = 50
+const compactScreen = ref(false)
+const visibleCount = ref(COMPACT_PAGE_SIZE)
+let compactMedia: MediaQueryList | null = null
+
+const displayedRows = computed(() =>
+  compactScreen.value ? rows.value.slice(0, visibleCount.value) : rows.value,
+)
+const hiddenCount = computed(() =>
+  compactScreen.value ? Math.max(0, rows.value.length - visibleCount.value) : 0,
+)
+
+function loadMore() {
+  visibleCount.value += COMPACT_PAGE_SIZE
+}
+
+function syncCompact(event?: MediaQueryListEvent) {
+  compactScreen.value = event ? event.matches : (compactMedia?.matches ?? false)
+}
+// ---------------------------------------------------------------------------
 
 const stats = computed(() => [
   { label: meta.metrics[0], value: total.value },
@@ -252,10 +288,23 @@ async function reload() {
     if (current !== requestNumber) return
     rows.value = payload.items
     total.value = payload.total
+    visibleCount.value = COMPACT_PAGE_SIZE
+    reloadToken.value += 1
   } catch (error) {
     if (current === requestNumber) errorMessage.value = error instanceof Error ? error.message : '业务列表读取失败'
   }
 }
 
-onMounted(reload)
+onMounted(() => {
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    compactMedia = window.matchMedia(COMPACT_QUERY)
+    syncCompact()
+    compactMedia.addEventListener('change', syncCompact)
+  }
+  void reload()
+})
+
+onBeforeUnmount(() => {
+  compactMedia?.removeEventListener('change', syncCompact)
+})
 </script>

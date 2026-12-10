@@ -46,6 +46,9 @@ import {
   crossModuleStats,
 } from '../domain/cross-module'
 
+// 受理口径与报告核对链路
+import { createEntry, runAction } from '../api/local-service'
+
 /* ------------------------------------------------------------------ */
 /* 准备数据：确保 localStorage 有 seed 数据                          */
 /* ------------------------------------------------------------------ */
@@ -409,4 +412,171 @@ describe('领域服务导出完整性', () => {
       expect(snapshot.count).toBe(rows.length)
     })
   }
+})
+
+/* ================================================================== */
+/* 6. 平差受理口径 —— 收拢重复提交、两路共用受理编号、结果快照         */
+/* ================================================================== */
+
+describe('平差受理口径', () => {
+  // 场景：同一项目先有一条 45° 导线和 0.0300m 有效水准；
+  // A 轮受理后重测导线、另测水准组成 B 轮，两版成套依据都获准用于本次。
+  const PROJECT = 'CALC-9001'
+  const ACCEPT_A = 'CALC-9001A'
+  const ACCEPT_B = 'CALC-9001B'
+  let traverseAId = 0
+  let levelingAId = 0
+  let calcAId = 0
+  let calcBId = 0
+  let reportAdoptedId = 0
+  let reportPendingId = 0
+
+  it('经办人提交平差时两路读数按当时已确认来源进入同一次结果', () => {
+    // 原始记录：45° 导线 + 0.0300m 水准，确认后成为 A 轮来源
+    const t = createEntry('traverse', {
+      '测站编号': 'TRAV-9001', '前视点': 'P2', '水平角': '45', '登记编号': 'TRAV-9001',
+    })
+    expect(t.ok).toBe(true)
+    traverseAId = Math.max(...listRows('traverse').map((r) => Number(r.id)))
+    runAction('traverse', traverseAId, '记录导线')
+
+    const l = createEntry('leveling', {
+      '起点号': 'B1', '终点号': 'B2', '高差值': '0.0300', '登记编号': 'LEVE-9001',
+    })
+    expect(l.ok).toBe(true)
+    levelingAId = Math.max(...listRows('leveling').map((r) => Number(r.id)))
+    runAction('leveling', levelingAId, '记录观测')
+
+    const before = listRows('calc').length
+    const c = createEntry('calc', {
+      '项目编号': PROJECT, '平差方法': '最小二乘', '闭合精度': '0.03',
+      '登记编号': ACCEPT_A, '负责人': '内业甲',
+    })
+    expect(c.ok).toBe(true)
+    expect(listRows('calc').length).toBe(before + 1)
+    calcAId = Math.max(...listRows('calc').map((r) => Number(r.id)))
+
+    const executed = runAction('calc', calcAId, '执行计算')
+    expect(executed.ok).toBe(true)
+    expect(executed.message).toContain(`受理编号 ${ACCEPT_A}`)
+
+    const history = calc.calcResultHistory(PROJECT)
+    expect(history.length).toBe(1)
+    expect(history[0].angleSum).toBeCloseTo(45, 6)
+    expect(history[0].heightSum).toBeCloseTo(0.03, 6)
+    expect(history[0].traverseIds).toContain(traverseAId)
+    expect(history[0].levelingIds).toContain(levelingAId)
+    expect(history[0].acceptanceNo).toBe(ACCEPT_A)
+  })
+
+  it('导线与水准两路分析共用同一份正式受理编号', () => {
+    const traverseOut = flowTraverseCalcAdjust().find((o) => o.targetId === calcAId)
+    const levelingOut = flowLevelingCalcClosure().find((o) => o.targetId === calcAId)
+    expect(traverseOut?.summary).toContain('水平角累计 45.0°')
+    expect(levelingOut?.summary).toContain('高差累计 0.0300m')
+    expect(traverseOut?.summary).toContain(`受理编号 ${ACCEPT_A}`)
+    expect(levelingOut?.summary).toContain(`受理编号 ${ACCEPT_A}`)
+  })
+
+  it('同一经办人的重复提交被收拢，受理编号不变', () => {
+    const before = listRows('calc').length
+    const dup = createEntry('calc', {
+      '项目编号': PROJECT, '平差方法': '近似平差', '闭合精度': '0.04',
+      '登记编号': 'CALC-9001-REPEAT', '负责人': '内业甲',
+    })
+    expect(dup.ok).toBe(true)
+    expect(dup.message).toContain('重复提交已收拢')
+    expect(dup.message).toContain(ACCEPT_A)
+    expect(listRows('calc').length).toBe(before)
+    const merged = listRows('calc').find((r) => Number(r.id) === calcAId)!
+    expect(String(merged['登记编号'])).toBe(ACCEPT_A)
+    expect(String(merged['平差方法'])).toBe('近似平差')
+  })
+
+  it('重测来源组成 B 轮受理，两版成套依据都获准用于本次', () => {
+    // 原来源撤回，重测导线 50° 与相同范围另一次水准 0.0400m 确认
+    runAction('traverse', traverseAId, '撤回记录')
+    runAction('leveling', levelingAId, '撤回记录')
+    createEntry('traverse', {
+      '测站编号': 'TRAV-9001-重测', '前视点': 'P2', '水平角': '50', '登记编号': 'TRAV-9001',
+    })
+    const traverseBId = Math.max(...listRows('traverse').map((r) => Number(r.id)))
+    runAction('traverse', traverseBId, '记录导线')
+    createEntry('leveling', {
+      '起点号': 'B1', '终点号': 'B2', '高差值': '0.0400', '登记编号': 'LEVE-9001-2',
+    })
+    const levelingBId = Math.max(...listRows('leveling').map((r) => Number(r.id)))
+    runAction('leveling', levelingBId, '记录观测')
+
+    // 另一内业组受理同一项目的 B 轮：不同经办人不算重复提交
+    const before = listRows('calc').length
+    createEntry('calc', {
+      '项目编号': PROJECT, '平差方法': '最小二乘', '闭合精度': '0.02',
+      '登记编号': ACCEPT_B, '负责人': '内业乙',
+    })
+    expect(listRows('calc').length).toBe(before + 1)
+    calcBId = Math.max(...listRows('calc').map((r) => Number(r.id)))
+    runAction('calc', calcBId, '执行计算')
+
+    const rounds = calc.acceptedRounds(PROJECT)
+    expect(rounds.map((r) => r.round)).toEqual(['A', 'B'])
+    expect(rounds[0].angleSum).toBeCloseTo(45, 6)
+    expect(rounds[1].angleSum).toBeCloseTo(50, 6)
+    expect(rounds[1].heightSum).toBeCloseTo(0.04, 6)
+
+    const sets = report.availableBasisSets().filter((s) => s.projectNo === PROJECT)
+    expect(sets.length).toBe(2)
+    expect(sets.map((s) => s.acceptanceNo)).toEqual([ACCEPT_A, ACCEPT_B])
+  })
+
+  it('报告选择 B 轮后提交，实际采用 B 轮的角度与高差且不夹用两轮', () => {
+    createEntry('report', {
+      '项目名称': '测试报告甲', '完成日期': '2026-12-10', '提交单位': '测绘一队',
+      '登记编号': 'REPO-9001',
+    })
+    reportAdoptedId = Math.max(...listRows('report').map((r) => Number(r.id)))
+    report.recordBasisChoice(reportAdoptedId, ACCEPT_B)
+    const submitted = runAction('report', reportAdoptedId, '提交报告')
+    expect(submitted.ok).toBe(true)
+    expect(submitted.message).toContain(`已采用受理编号 ${ACCEPT_B}`)
+
+    const adoption = report.reportAdoption(reportAdoptedId)!
+    expect(adoption.mode).toBe('adopted')
+    expect(adoption.angleSum).toBeCloseTo(50, 6)
+    expect(adoption.heightSum).toBeCloseTo(0.04, 6)
+    expect(report.adoptionMixesRounds(reportAdoptedId)).toBe(false)
+  })
+
+  it('尚未决定采用版本的报告提交后留下待复核原因', () => {
+    createEntry('report', {
+      '项目名称': '测试报告乙', '完成日期': '2026-12-10', '提交单位': '测绘一队',
+      '登记编号': 'REPO-9002',
+    })
+    reportPendingId = Math.max(...listRows('report').map((r) => Number(r.id)))
+    const submitted = runAction('report', reportPendingId, '提交报告')
+    expect(submitted.ok).toBe(true)
+    expect(submitted.message).toContain('待复核')
+
+    const adoption = report.reportAdoption(reportPendingId)!
+    expect(adoption.mode).toBe('pending-review')
+    expect(adoption.reason).toContain('尚未决定采用版本')
+    expect(adoption.angleSum).toBeNull()
+    expect(adoption.heightSum).toBeNull()
+  })
+
+  it('历史已经采用过的平差在来源撤回后仍能查到当时有效的数值', () => {
+    runAction('calc', calcBId, '撤回记录')
+    // B 轮不再可受理
+    const sets = report.availableBasisSets().filter((s) => s.projectNo === PROJECT)
+    expect(sets.map((s) => s.acceptanceNo)).toEqual([ACCEPT_A])
+    // 但历史快照与报告采用记录保持当时数值
+    const history = calc.calcResultHistory(PROJECT)
+    expect(history.length).toBe(2)
+    expect(history[1].angleSum).toBeCloseTo(50, 6)
+    expect(history[1].heightSum).toBeCloseTo(0.04, 6)
+    const adoption = report.reportAdoption(reportAdoptedId)!
+    expect(adoption.mode).toBe('adopted')
+    expect(adoption.angleSum).toBeCloseTo(50, 6)
+    expect(adoption.heightSum).toBeCloseTo(0.04, 6)
+  })
 })

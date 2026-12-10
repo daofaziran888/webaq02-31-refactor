@@ -6,6 +6,16 @@ import { domainFor } from '@/domain'
 // 会写进数据的「往回走」动作：命中就把这条记录标成异常态，看板上能一眼看出来。
 const NEGATIVE_ACTIONS = ['撤回', '撤销', '作废', '拒绝', '驳回', '停用', '忽略', '下线', '回滚']
 
+// 领域模块可选的钩子：收拢重复提交、动作落账后的业务后置处理。
+type DomainHooks = {
+  duplicateOf?: (rows: EntryRow[], values: Record<string, string>) => EntryRow | undefined
+  afterAction?: (row: EntryRow, action: string) => string | void
+}
+
+function domainHooks(key: string): DomainHooks {
+  return domainFor(key) as unknown as DomainHooks
+}
+
 export function moduleMeta(key: string): ModuleMeta {
   const meta = MODULE_BY_KEY.get(key)
   if (!meta) {
@@ -36,6 +46,22 @@ export function createEntry(key: string, values: Record<string, string>): Action
     return { ok: false, message: `缺少必填字段：${missing.join('、')}` }
   }
   const rows = listRows(key)
+  // 受理口径：同一经办人对同一笔业务的重复提交收拢到首次受理的记录，
+  // 正式受理编号保持不变，只把本次提交的字段值并进去。
+  const duplicate = domainHooks(key).duplicateOf?.(rows, values)
+  if (duplicate) {
+    const merged: EntryRow = { ...duplicate }
+    for (const field of meta.fields) {
+      if (field === '登记编号' || field === '项目编号' || field === '负责人') continue
+      const value = values[field]?.trim()
+      if (value) merged[field] = value
+    }
+    saveRows(key, rows.map((row) => (Number(row.id) === Number(duplicate.id) ? merged : row)))
+    return {
+      ok: true,
+      message: `${meta.entity}同一经办人的重复提交已收拢，沿用受理编号 ${merged['登记编号']}`,
+    }
+  }
   const id = Math.max(0, ...rows.map((row) => Number(row.id) || 0)) + 1
   const entry: EntryRow = {
     id,
@@ -76,7 +102,10 @@ export function runAction(key: string, id: number, action: string): ActionResult
   const next = [...rows]
   next[index] = updated
   saveRows(key, next)
-  return { ok: true, message: `${meta.entity}已${action}，当前状态「${target}」` }
+  // 领域后置处理：平差执行计算落存受理结果、报告提交核对采用依据等。
+  const note = domainHooks(key).afterAction?.(updated, action)
+  const message = `${meta.entity}已${action}，当前状态「${target}」`
+  return { ok: true, message: note ? `${message}；${note}` : message }
 }
 
 export function resetModule(key: string): PageResult {
